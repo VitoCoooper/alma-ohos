@@ -5,7 +5,7 @@ import test from 'node:test'
 
 const path = new URL('../entry/src/main/ets/Protocol.ets', import.meta.url)
 const js = stripTypeScriptTypes(readFileSync(path, 'utf8'))
-const { phonePrefs, desktopPrefs, settingsPatch, expandTools, connectionInfo, parseLink, reconnectDelay, generate, applyEvent, messageText, messageGroups, toolLabel, toolSections, inlineImage, attachmentDetail, modelGroups, modelName, levels, speeds, modelChange, speedChange, prepend, moveThread, markdown, tableColumns, tableTsv, inlineRuns, blockGap, codeRuns, dayPath, groupOf, paneTitle, mergeItems, filePath, activityGroups, activitySummary, parsePrompt, promptKeys } = await import('data:text/javascript,' + encodeURIComponent(js))
+const { MarkdownTail, threadList, mergeTail, groupChats, phonePrefs, desktopPrefs, settingsPatch, expandTools, connectionInfo, parseLink, reconnectDelay, generate, applyEvent, messageText, messageGroups, toolLabel, toolSections, inlineImage, attachmentDetail, modelGroups, modelName, levels, speeds, modelChange, speedChange, prepend, moveThread, markdown, tableColumns, tableTsv, inlineRuns, blockGap, codeRuns, dayPath, groupOf, paneTitle, mergeItems, filePath, activityGroups, activitySummary, parsePrompt, promptKeys } = await import('data:text/javascript,' + encodeURIComponent(js))
 
 test('pairing links preserve proxy paths and plus signs, reject missing keys', () => {
   assert.deepEqual(parseLink('alma://connect?u=https%3A%2F%2Fexample.org%2Frelay%2F&e2e=1&k=a+b'),
@@ -314,4 +314,55 @@ test('tool expansion follows the desktop default until explicitly opened or clos
   assert.equal(expandTools({ ...prefs, tools: 'never' }, true), false)
   assert.equal(expandTools({ ...prefs, tools: 'never' }, true, true), true)
   assert.equal(expandTools({ ...prefs, tools: 'always' }, true, false), false)
+})
+
+test('ordered text, independent shell output, snapshot watermark and stale epochs', () => {
+  const seen = new Map()
+  let rows = [{id:'a', metadata:{streamEpoch:'current',streamSeq:1}, message:{parts:[
+    {type:'text',text:'A'}, {type:'tool-Bash',toolCallId:'t'}
+  ]}}]
+  const push = (...deltas) => {
+    rows = applyEvent(rows,{type:'message_delta',data:{messageId:'a',deltas}},seen)
+    return rows
+  }
+  const word = (seq,text) => ({type:'text_append',partIndex:0,seq,text,streamEpoch:'current'})
+  const shell = seq => ({type:'tool_output_streaming',partIndex:-1,toolCallId:'t',seq,stream:{stdout:String(seq)}})
+  const initial = rows
+  assert.equal(push(word(1,'A'),word(3,'C')), initial)
+  push(shell(1), shell(1), shell(2), shell(3),word(2,'B'))
+  assert.equal(rows[0].message.parts[0].text,'ABC')
+  assert.equal(rows[0].message.parts[1].streamingOutput.stdout,'123')
+  const finished = rows
+  assert.equal(push({...word(4,'X'),streamEpoch:'previous'}, word(3,'C')),finished)
+  assert.equal(seen.get('a').pending.size,0)
+})
+
+test('list delta uses the unfiltered server order and rejects mismatched bases', () => {
+  const held = [{id:'a',metadata:{gtdStatus:'archived'}},{id:'b'},{id:'c'}]
+  const delta = {base:'one',count:3,gone:[1],rows:[[0,{id:'x',isFavorited:true}]]}
+  const next = threadList(JSON.stringify(delta),held,'one')
+  assert.equal(next[2],held[2])
+  assert.deepEqual(groupChats(next,'',''),[[next[0]],[],[held[2]]])
+  assert.equal(threadList(JSON.stringify(delta),held,'two'),undefined)
+  assert.equal(threadList(JSON.stringify({...delta,count:2}),held,'one'),undefined)
+  assert.deepEqual(groupChats([{id:'y',title:'ABC',workspaceId:'p',isGenerating:true},...next],'p',' ab ')[1].map(t=>t.id),['y'])
+})
+
+test('completion keeps the earlier window and detects changed paths', () => {
+  const rows = Array.from({length:240},(_,i)=>({id:String(i)}))
+  const messages = rows.slice(200).map(m=>({...m,done:true}))
+  const merged = mergeTail(rows,{messagesOffset:210,messages},10)
+  assert.equal(merged[199],rows[199])
+  assert.equal(merged[200],messages[0])
+  assert.equal(mergeTail(rows,{messagesOffset:209,messages},10),undefined)
+})
+
+test('incremental markdown equals full parsing at every split and after replacement', () => {
+  const tail = new MarkdownTail()
+  for (const text of ['# 标题\n\n段落\n换行\n\n~~~ts\na\n\nb\n~~~\n\n| 表 |\n| - |\n| 值 |\n\n- 结尾',
+    '重写\n\n**粗体**\n\n末尾','CRLF\r\n\r\n正文']) {
+    for (let i=0;i<=text.length;i++) assert.deepEqual(tail.parse(text.slice(0,i)),markdown(text.slice(0,i)))
+  }
+  const first = tail.parse('已完成\n\n输入')[0]
+  assert.equal(tail.parse('已完成\n\n输入中')[0],first)
 })

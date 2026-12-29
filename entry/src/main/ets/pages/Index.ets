@@ -15,9 +15,9 @@ import { scanBarcode, scanCore } from '@kit.ScanKit'
 import { common } from '@kit.AbilityKit'
 import { deviceInfo } from '@kit.BasicServicesKit'
 import { i18n } from '@kit.LocalizationKit'
-import { Backend } from '../Backend'
+import { Backend, Validation } from '../Backend'
 import { loadHost, saveHost, forgetHost } from '../Store'
-import { PairingOffer, Part, Thread, Metadata, Message, ThreadEvent, parseLink, generate, applyEvent, prepend, moveThread,
+import { StreamState, mergeTail, groupChats, threadList, PairingOffer, Part, Thread, Metadata, Message, ThreadEvent, parseLink, generate, applyEvent, prepend, moveThread,
   reconnectDelay } from '../Protocol'
 
 interface Workspace {
@@ -29,19 +29,66 @@ interface Retry {
   delay: number
   project: string
   thread: string
+  section: string
+  pane: string
+  space: string
+  personal: string
+  span: number
+}
+
+class ChatRows implements IDataSource {
+  private rows: Thread[] = []
+  private listeners: Set<DataChangeListener> = new Set()
+
+  totalCount(): number { return this.rows.length }
+  getData(index: number): Thread { return this.rows[index] }
+  registerDataChangeListener(listener: DataChangeListener): void { this.listeners.add(listener) }
+  unregisterDataChangeListener(listener: DataChangeListener): void { this.listeners.delete(listener) }
+
+  replace(rows: Thread[]): void {
+    this.rows = rows
+    this.listeners.forEach((listener: DataChangeListener) => listener.onDataReloaded())
+  }
+}
+
+@Component
+struct EntryRow {
+  @Prop title: string
+  @Prop subtitle: string
+  @Prop status: string
+  @Prop rowId: string = ''
+  click: () => void = () => {}
+
+  build() {
+    Row({ space: 8 }) {
+      Column({ space: 4 }) {
+        Text(this.title).fontColor(ink).fontSize(17).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        if (this.subtitle) {
+          Text(this.subtitle).fontColor(muted).fontSize(13).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+      }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+      if (this.status === '工作中') {
+        LoadingProgress().width(17).height(17).color(muted)
+      } else if (this.status) {
+        Text(this.status).fontColor(this.status.startsWith('●') ? $r('app.color.warning') : muted).fontSize(13)
+      }
+      Image($r('app.media.ic_back')).width(16).height(16).opacity(0.65).rotate({ angle: 180 })
+    }.height(68).width('100%').border({ width: { bottom: 0.5 }, color: line }).id(this.rowId).onClick(this.click)
+  }
 }
 
 @Entry
 @Component
 struct Index {
+  @State private creating: boolean = false
   @State private online: boolean = false
   @State private busy: boolean = false
   @State private error: string = ''
   @State private pasting: boolean = false
   @State private link: string = ''
   @State private projects: Workspace[] = []
-  @State private project: string = ''
-  @State private threads: Thread[] = []
+  @State @Watch('regroup') private project: string = ''
+  @State @Watch('regroup') private threads: Thread[] = []
   @State private current?: Thread = undefined
   @State private messages: Message[] = []
   @State private draft: string = ''
@@ -49,8 +96,8 @@ struct Index {
   @State private saved: boolean = false
   @State private earlier: number = 0
   @State private section: string = '对话'
-  @State private search: string = ''
-  @State private folded: string[] = []
+  @State @Watch('regroup') private search: string = ''
+  @State @Watch('regroup') private folded: string[] = []
   @State private fleet: Snapshot = { workspaces: [], tabs: [], panes: [] }
   @State private space: string = ''
   @State private pane: string = ''
@@ -73,13 +120,24 @@ struct Index {
   private stopFleet?: () => void
   private stopChat?: () => void
   private client?: Backend
-  private seen: Map<string, number> = new Map()
+  private seen: Map<string, StreamState> = new Map()
+  private chatRows: ChatRows = new ChatRows()
+  @State private emptyChats: boolean = true
+  private listTag: string = ''
+  private projectTag: string = ''
+  private projectRequest: number = 0
+  private listRequest: number = 0
+  @State private refreshing: boolean = false
+  @State private pulling: boolean = false
+  private bottomTimer: number = -1
+  private gapTimer: number = -1
+  private modelRequest?: Promise<void>
   private scroller: Scroller = new Scroller()
   @State private files: Part[] = []
   private pendingFiles: Map<string, Part[]> = new Map()
   private drafts: Map<string, string> = new Map()
   private revision: number = 0
-  private follow: boolean = true
+  @State private follow: boolean = true
   private retryTimer: number = -1
   private redial?: () => void
 
@@ -107,12 +165,14 @@ struct Index {
     try {
       const offer = await loadHost()
       this.saved = !!offer
-      if (offer) await this.connect(offer)
+      if (offer) {
+        this.connect(offer)
+        return
+      }
     } catch {
       this.error = '无法读取已保存的配对'
-    } finally {
-      this.busy = false
     }
+    this.busy = false
   }
 
   private async scan(): Promise<void> {
@@ -170,9 +230,16 @@ struct Index {
     old?.close()
     this.revision++
     this.online = false
+    this.creating = false
     this.current = undefined
     this.messages = []
     this.threads = []
+    this.listTag = ''
+    this.projectTag = ''
+    this.refreshing = false
+    this.pulling = false
+    this.modelRequest = undefined
+    this.clearStream()
     this.projects = []
     this.project = ''
     this.files = []
@@ -213,7 +280,8 @@ struct Index {
     api.onDisconnect = () => {
       if (api !== this.client) return
       const resume: Retry | undefined = this.online ? {
-        delay: 0, project: this.project, thread: this.section === '对话' ? this.current?.id ?? '' : ''
+        delay: 0, project: this.project, thread: this.creating ? '' : this.current?.id ?? '', section: this.section,
+        pane: this.pane, space: this.space, personal: this.personal, span: this.span
       } : retry
       if (this.current) this.saveDraft(this.current.id)
       this.detach()
@@ -242,8 +310,20 @@ struct Index {
       this.busy = false
       if (retry) {
         this.project = retry.project
-        const row = rows.find((t: Thread) => t.id === retry.thread)
-        if (row) this.open(row)
+        this.space = retry.space
+        if (retry.section === '个人助手') {
+          this.section = retry.section
+          this.personal = retry.personal
+          this.span = retry.span
+          if (!retry.thread) this.loadDay(retry.span)
+        } else if (retry.section === 'Agent') this.switchTo('Agent')
+        if (retry.pane) {
+          this.openPane({ pane_id: retry.pane, workspace_id: retry.space, tab_id: '', agent_status: '' })
+        } else if (retry.thread) {
+          const row = rows.find((t: Thread) => t.id === retry.thread && t.metadata?.gtdStatus !== 'archived')
+          if (row) this.open(row)
+          else if (retry.section === '个人助手') this.open({ id: retry.thread, title: 'Alma' })
+        }
       } else if (newPair) {
         try {
           await saveHost(offer)
@@ -265,60 +345,94 @@ struct Index {
   }
 
   private async refreshProjects(api: Backend): Promise<void> {
+    const version = ++this.projectRequest
+    const check = new Validation()
+    check.tag = this.projectTag
     try {
-      const spaces = JSON.parse(await api.request('/api/workspaces?includeWorktrees=true')) as Workspace[]
-      if (api !== this.client || !Array.isArray(spaces)) return
+      const raw = await api.request('/api/workspaces?includeWorktrees=true', undefined, http.RequestMethod.GET, check)
+      if (api !== this.client || version !== this.projectRequest || check.unchanged) return
+      const spaces = JSON.parse(raw) as Workspace[]
+      if (!Array.isArray(spaces)) throw Error('projects')
+      this.projectTag = check.tag
       this.projects = spaces
       if (this.project && !spaces.some((w: Workspace) => w.id === this.project)) this.project = ''
     } catch {
-      if (api === this.client) this.error = '项目加载失败'
+      if (api === this.client && version === this.projectRequest && !this.current) this.error = '项目加载失败'
     }
   }
 
   private async list(api: Backend): Promise<Thread[]> {
-    const rows = JSON.parse(await api.request('/api/threads?fields=list&delta=1')) as Thread[]
-    return rows.filter((t: Thread) => !!t.id && t.metadata?.gtdStatus !== 'archived')
+    const path = '/api/threads?fields=list&delta=1'
+    const check = new Validation()
+    const base = this.listTag
+    check.tag = base
+    const held = this.threads
+    const raw = await api.request(path, undefined, http.RequestMethod.GET, check)
+    if (check.unchanged) return this.threads
+    let rows = threadList(raw, held, base)
+    if (!rows && base && api === this.client) {
+      check.tag = ''
+      rows = threadList(await api.request(path, undefined, http.RequestMethod.GET, check), [], '')
+    }
+    if (!rows) throw Error('list')
+    if (api === this.client && this.threads === held) this.listTag = check.tag
+    return rows
   }
 
   private async refresh(): Promise<void> {
     const api = this.client
-    if (!api || this.busy) return
-    this.busy = true
+    if (!api || this.refreshing) return
+    const request = ++this.listRequest
+    this.refreshing = true
+    if (this.error === '加载对话失败' || this.error === '项目加载失败') this.error = ''
+    const held = this.threads
     try {
       const rows = await this.list(api)
-      if (api === this.client) {
-        this.threads = rows
-        this.error = ''
-        await this.refreshProjects(api)
-      }
+      if (api !== this.client || request !== this.listRequest) return
+      if (held === this.threads && held !== rows) this.threads = rows
+      await this.refreshProjects(api)
     } catch {
-      if (api === this.client) this.error = '加载对话失败'
+      if (api === this.client && !this.current && this.section === '对话') this.error = '加载对话失败'
     } finally {
-      if (api === this.client) this.busy = false
+      if (api === this.client && request === this.listRequest) {
+        this.refreshing = false
+        this.pulling = false
+      }
     }
   }
 
   private async createThread(): Promise<void> {
     const api = this.client
     if (!api || this.busy) return
+    const draftId = 'draft:' + this.project
+    const version = ++this.revision
+    this.open({ id: draftId, title: '新对话' }, true)
     this.busy = true
     try {
       const body: Record<string, string> = { 'title': '新对话' }
       if (this.project) body['workspaceId'] = this.project
       const row = JSON.parse(await api.request('/api/threads', JSON.stringify(body))) as Thread
       if (!row.id) throw Error('thread')
-      if (this.client === api) {
-        this.threads = [row].concat(this.threads)
-        this.open(row)
-      }
+      if (this.client !== api) return
+      this.listTag = ''
+      this.threads = [row].concat(this.threads.filter((t: Thread) => t.id !== row.id))
+      if (version !== this.revision) return
+      this.drafts.delete(draftId)
+      this.pendingFiles.delete(draftId)
+      this.current = row
+      this.creating = false
+      this.busy = false
     } catch {
-      if (this.client === api) this.error = '新建对话失败'
-    } finally {
-      if (this.client === api && !this.current) this.busy = false
+      if (version === this.revision) {
+        this.onBackPress()
+        this.error = '新建对话失败，已保留草稿'
+      }
     }
   }
 
-  private open(row: Thread): void {
+  private open(row: Thread, creating: boolean = false): void {
+    this.creating = creating
+    this.clearStream()
     this.current = row
     this.earlier = 0
     this.files = this.pendingFiles.get(row.id) ?? []
@@ -327,33 +441,36 @@ struct Index {
     this.generating = !!row.isGenerating
     this.messages = []
     this.error = ''
-    this.loadMessages()
+    if (!creating) this.loadMessages()
   }
 
-  private async loadMessages(older: boolean = false): Promise<void> {
+  private async loadMessages(older: boolean = false, reconcile: boolean = false): Promise<void> {
     const api = this.client
-    if (!api || !this.current) return
+    if (!api || !this.current || this.creating) return
     if (this.pane) return this.loadAgent(api, older)
     const version = ++this.revision
     this.busy = true
     try {
       const query = older ? '?before=' + encodeURIComponent(this.messages[0].id) + '&limit=100' :
-        '?tail=' + Math.max(40, this.messages.length)
+        '?tail=' + (reconcile ? 40 : Math.max(40, this.messages.length))
       const path = '/api/threads/' + encodeURIComponent(this.current.id) + query
       const thread = JSON.parse(await api.request(path)) as Thread
       if (version !== this.revision) return
       if (thread.id !== this.current?.id) throw Error('thread')
-      this.earlier = thread.messagesOffset ?? 0
       if (older) {
+        this.earlier = thread.messagesOffset ?? 0
         const rows = thread.messages ?? []
         this.messages = prepend(rows, this.messages)
         this.follow = false
         return
       }
+      const merged = reconcile ? mergeTail(this.messages, thread, this.earlier) : thread.messages ?? []
+      if (!merged) return this.loadMessages()
+      if (!reconcile || (thread.messagesOffset ?? 0) <= this.earlier) this.earlier = thread.messagesOffset ?? 0
       this.current = thread
       this.generating = !!thread.isGenerating
-      this.seen.clear()
-      this.messages = thread.messages ?? []
+      this.clearStream()
+      this.messages = merged
       this.bottom()
     } catch {
       if (version === this.revision) this.error = '消息加载失败'
@@ -362,8 +479,18 @@ struct Index {
     }
   }
 
+  private clearStream(): void {
+    this.seen.clear()
+    clearTimeout(this.gapTimer)
+    clearTimeout(this.bottomTimer)
+    this.gapTimer = -1
+    this.bottomTimer = -1
+  }
+
   private bottom(): void {
-    if (this.follow) setTimeout(() => {
+    if (!this.follow || this.bottomTimer !== -1) return
+    this.bottomTimer = setTimeout(() => {
+      this.bottomTimer = -1
       if (this.current && this.follow) this.scroller.scrollEdge(Edge.Bottom)
     }, 30)
   }
@@ -374,6 +501,7 @@ struct Index {
       return
     }
     if (event.type === 'thread_workspace_set') {
+      this.listTag = ''
       moveThread(this.threads, event.data)
       this.threads = this.threads.slice()
       return
@@ -381,6 +509,7 @@ struct Index {
     if (['generation_started', 'generation_completed', 'generation_stopped', 'generation_error'].includes(event.type)) {
       const t = this.threads.find((row: Thread) => row.id === (event.data.threadId ?? event.data.id))
       if (t) {
+        this.listTag = ''
         t.isGenerating = event.type === 'generation_started'
         this.threads = this.threads.slice()
       }
@@ -391,7 +520,7 @@ struct Index {
     if (['generation_completed', 'generation_stopped', 'generation_error'].includes(event.type)) {
       this.generating = false
       if (event.type === 'generation_error') this.error = '生成失败'
-      this.loadMessages()
+      this.loadMessages(false, event.type === 'generation_completed')
       return
     }
     if (event.type === 'generation_started') this.generating = true
@@ -400,6 +529,16 @@ struct Index {
       return
     }
     const updated = applyEvent(this.messages, event, this.seen)
+    if (event.type === 'message_delta' && this.gapTimer === -1 &&
+      (!this.seen.has(event.data.messageId) || this.seen.get(event.data.messageId)?.pending.size)) {
+      const id = event.data.messageId
+      this.gapTimer = setTimeout(() => {
+        this.gapTimer = -1
+        if (!this.busy && (this.seen.get(id)?.pending.size || !this.messages.some((m: Message) => m.id === id))) {
+          this.loadMessages(false, true)
+        }
+      }, 750)
+    }
     if (updated !== this.messages) {
       this.messages = updated
       this.bottom()
@@ -407,7 +546,8 @@ struct Index {
   }
 
   private saveDraft(id: string): void {
-    this.drafts.set(id, this.draft)
+    if (this.draft) this.drafts.set(id, this.draft)
+    else this.drafts.delete(id)
     if (this.files.length) this.pendingFiles.set(id, this.files)
     else this.pendingFiles.delete(id)
     this.files = []
@@ -457,6 +597,7 @@ struct Index {
     const stop = this.generating
     if (!stop && !this.draft.trim() && !this.files.length) return
     const text = this.draft
+    const sent = this.files
     const command = stop ? JSON.stringify({ type: 'stop_generation', data: { 'threadId': thread.id } as Record<string, string> }) :
       generate(thread, text, i18n.getTimeZone().getID(), this.files, this.chosen())
     this.generating = true
@@ -464,8 +605,14 @@ struct Index {
     try {
       await api.send(command)
       if (api !== this.client || thread.id !== this.current?.id) return
-      if (!stop && this.draft === text) this.draft = ''
-      if (!stop) this.files = []
+      if (!stop && this.draft === text) {
+        this.draft = ''
+        this.drafts.delete(thread.id)
+      }
+      if (!stop) {
+        this.files = this.files.filter((file: Part) => !sent.includes(file))
+        this.pendingFiles.delete(thread.id)
+      }
       this.follow = true
       this.bottom()
     } catch {
@@ -487,8 +634,10 @@ struct Index {
       return true
     }
     this.stopChat?.()
+    this.clearStream()
     this.pane = ''
     this.saveDraft(this.current.id)
+    this.creating = false
     this.current = undefined
     this.messages = []
     this.revision++
@@ -503,7 +652,7 @@ struct Index {
   pairing() {
     Blank()
     Image($r('app.media.app_icon')).width(88).height(88).borderRadius(22).backgroundColor(Color.White)
-    Text('Alma').fontSize(34).fontWeight(FontWeight.Bold).margin({ top: 28 })
+    Text($r('app.string.app_name')).fontSize(34).fontWeight(FontWeight.Bold).margin({ top: 28 })
     Text('把电脑上的 Agent 装进口袋。').fontSize(17).opacity(0.65).margin({ top: 6 })
     Blank()
     if (this.busy) {
@@ -661,7 +810,16 @@ struct Index {
     return m ? modelName(m) : (this.current?.model || this.defaultId).split(':').pop() || '模型'
   }
 
-  private async refreshModels(api: Backend): Promise<void> {
+  private refreshModels(api: Backend): Promise<void> {
+    if (!this.modelRequest) {
+      this.modelRequest = this.fetchModels(api).finally(() => {
+        if (api === this.client) this.modelRequest = undefined
+      })
+    }
+    return this.modelRequest
+  }
+
+  private async fetchModels(api: Backend): Promise<void> {
     try {
       const result = JSON.parse(await api.request('/api/models')) as Models
       if (api !== this.client) return
@@ -715,6 +873,11 @@ struct Index {
 
   private async showModels(): Promise<void> {
     if (!this.client || this.pane || this.busy || this.generating) return
+    if (this.models.length) {
+      this.present('模型')
+      this.refreshModels(this.client)
+      return
+    }
     const version = this.revision
     this.error = ''
     this.busy = true
@@ -746,9 +909,17 @@ struct Index {
     return value.toLowerCase().includes(this.search.trim().toLowerCase())
   }
 
-  private chats(group: string): Thread[] {
-    return this.threads.filter((t: Thread) => (!this.project || this.project === t.workspaceId) &&
-      this.matches(t.title || '新对话') && (t.isFavorited ? '收藏' : t.isGenerating ? '工作中' : '对话') === group)
+  private regroup(): void {
+    const groups = groupChats(this.threads, this.project, this.search)
+    const titles = ['收藏', '工作中', '对话']
+    const rows: Thread[] = []
+    groups.forEach((group: Thread[], i: number) => {
+      if (!group.length) return
+      rows.push({ id: '', title: titles[i] })
+      if (!this.folded.includes(titles[i])) rows.push(...group)
+    })
+    this.emptyChats = !rows.length
+    this.chatRows.replace(rows)
   }
 
   private agents(group: string): Pane[] {
@@ -825,45 +996,14 @@ struct Index {
   }
 
   @Builder
-  entryRow(title: string, subtitle: string, status: string, click: () => void, id: string = '') {
-    Row({ space: 8 }) {
-      Column({ space: 4 }) {
-        Text(title).fontColor(ink).fontSize(17).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-        if (subtitle) {
-          Text(subtitle).fontColor(muted).fontSize(13).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-        }
-      }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-      if (status === '工作中') {
-        LoadingProgress().width(17).height(17).color(muted)
-      } else if (status) {
-        Text(status).fontColor(status.startsWith('●') ? $r('app.color.warning') : muted).fontSize(13)
-      }
-      Image($r('app.media.ic_back')).width(16).height(16).opacity(0.65).rotate({ angle: 180 })
-    }.height(68).width('100%').border({ width: { bottom: 0.5 }, color: line }).id(id).onClick(click)
-  }
-
-  @Builder
-  chatGroup(name: string) {
-    if (this.chats(name).length) {
-      this.group(name)
-      if (!this.folded.includes(name)) {
-        ForEach(this.chats(name), (t: Thread) => {
-          this.entryRow(t.title || '新对话', this.projects.find((w: Workspace) => w.id === t.workspaceId)?.name ||
-            t.model?.split(':').pop() || '', t.isGenerating ? '工作中' : clock(t.updatedAt), () => this.open(t), 'thread-' + t.id)
-        }, (t: Thread) => t.id + t.title + t.updatedAt + t.workspaceId + t.isGenerating)
-      }
-    }
-  }
-
-  @Builder
   agentGroup(name: string) {
     if (this.agents(name).length) {
       this.group(name)
       if (!this.folded.includes(name)) {
         ForEach(this.agents(name), (p: Pane) => {
-          this.entryRow(paneTitle(p, this.fleet), p.agent + ' · ' + (p.turn_title || p.workspace_id),
-            name === '需要你' ? (p.blocked_kind === 'approve' ? '● 需要批准' : '● 等待回答') :
-            name === '工作中' ? name : '', () => this.openPane(p))
+          EntryRow({ title: paneTitle(p, this.fleet), subtitle: p.agent + ' · ' + (p.turn_title || p.workspace_id),
+            status: name === '需要你' ? (p.blocked_kind === 'approve' ? '● 需要批准' : '● 等待回答') :
+            name === '工作中' ? name : '', click: () => this.openPane(p) })
         }, (p: Pane) => p.pane_id + paneTitle(p, this.fleet) + p.turn_title + p.agent_status)
       }
     }
@@ -887,27 +1027,45 @@ struct Index {
         }
       }
     }.scrollable(ScrollDirection.Horizontal).width('100%').align(Alignment.Start).margin({ top: 12, bottom: 8 })
-    Refresh({ refreshing: $$this.busy }) {
-      Scroll() {
-        Column() {
-          if (this.section === '对话') {
-            this.chatGroup('收藏')
-            this.chatGroup('工作中')
-            this.chatGroup('对话')
-          } else {
+    Refresh({ refreshing: $$this.pulling }) {
+      if (this.section === '对话') {
+        List() {
+          LazyForEach(this.chatRows, (row: Thread) => {
+            ListItem() {
+              if (row.id) {
+                EntryRow({ title: row.title || '新对话',
+                  subtitle: this.projects.find((w: Workspace) => w.id === row.workspaceId)?.name ||
+                    row.model?.split(':').pop() || '',
+                  status: row.isGenerating ? '工作中' : clock(row.updatedAt),
+                  click: () => this.open(row), rowId: 'thread-' + row.id })
+              } else {
+                this.group(row.title)
+              }
+            }
+          }, (t: Thread) => t.id ? JSON.stringify([t.id, t.title, t.workspaceId, t.updatedAt, t.isGenerating, t.model]) :
+            'group:' + t.title)
+          if (!this.refreshing && this.emptyChats) {
+            ListItem() { Text(this.search ? '无搜索结果' : '暂无对话').fontColor(muted).padding(30) }
+          }
+        }.height('100%').width('100%')
+      } else {
+        Scroll() {
+          Column() {
             this.agentGroup('需要你')
             this.agentGroup('工作中')
             this.agentGroup('已处理')
-          }
-          if (!this.busy && this.emptyList()) {
-            Text(this.search ? '无搜索结果' : '暂无对话').fontColor(muted).padding(30)
-          }
-        }.width('100%')
-      }.align(Alignment.Top).height('100%')
+            if (!this.busy && this.emptyList()) {
+              Text(this.search ? '无搜索结果' : '暂无对话').fontColor(muted).padding(30)
+            }
+          }.width('100%')
+        }.align(Alignment.Top).height('100%')
+      }
     }.layoutWeight(1).onRefreshing(() => {
-      this.busy = false
       if (this.section === '对话') this.refresh()
-      else this.switchTo('Agent')
+      else {
+        this.pulling = false
+        this.switchTo('Agent')
+      }
     })
     Search({ value: this.search, placeholder: '搜索' }).height(48).backgroundColor(glass).fontColor(ink)
       .placeholderColor(muted).searchIcon({ color: ink }).margin({ top: 8, bottom: 10 })
@@ -915,8 +1073,7 @@ struct Index {
   }
 
   private emptyList(): boolean {
-    return this.section === '对话' ? !['收藏', '工作中', '对话'].some((g: string) => this.chats(g).length > 0) :
-      !['需要你', '工作中', '已处理'].some((g: string) => this.agents(g).length > 0)
+    return !['需要你', '工作中', '已处理'].some((g: string) => this.agents(g).length > 0)
   }
 
   private async changeRoutine(r: Routine, run: boolean): Promise<void> {
@@ -967,7 +1124,7 @@ struct Index {
       if (!this.folded.includes(label)) {
         Column() {
           ForEach(rows, (row: Activity) => {
-            this.entryRow(row.title, activitySummary(row), clock(row.at), () => this.activity(row))
+            EntryRow({ title: row.title, subtitle: activitySummary(row), status: clock(row.at), click: () => this.activity(row) })
           })
         }.padding({ left: 14, right: 14 }).backgroundColor(panel).borderRadius(20).clip(true)
       }
@@ -999,7 +1156,7 @@ struct Index {
           LoadingProgress().color(ink).width(26).height(26)
         } else if (this.personal === '例行任务') {
           ForEach(this.routines, (r: Routine) => {
-            this.entryRow(r.name, r.schedule, r.enabled ? '已启用' : '已停用', () => this.routineDialog(r))
+            EntryRow({ title: r.name, subtitle: r.schedule, status: r.enabled ? '已启用' : '已停用', click: () => this.routineDialog(r) })
           })
           if (!this.routines.length) { Text('暂无例行任务').fontColor(muted) }
         } else if (this.day) {
@@ -1046,40 +1203,51 @@ struct Index {
         .id('chat.models').onClick(() => this.showModels())
       Button() { Image($r('app.media.ic_more')).width(22).height(22) }
         .width(48).height(48).padding(0).backgroundColor(glass).accessibilityText('更多')
-        .bindMenu(this.chatMenu())
+        .enabled(!this.creating).bindMenu(this.chatMenu())
     }.height(62).width('100%').id('chat-' + this.current?.id)
     if (this.busy) { LoadingProgress().color(muted).width(22).height(22) }
-    List({ space: 17, scroller: this.scroller }) {
-      if (this.earlier > 0 && this.messages.length > 0) {
-        ListItem() {
-          Button('加载更早的消息').fontColor(ink).backgroundColor(glass).enabled(!this.busy).onClick(() => this.loadMessages(true))
-        }
-      }
-      ForEach(this.messages, (m: Message, i: number) => {
-        if (visible(m)) {
-          ListItem() { Transcript({ row: this.messages[i], defaults: this.desktop }) }
-        }
-      }, (m: Message, i: number) => i + ':' + m.id + ':' + visible(m))
-      if (this.generating) {
-        ListItem() {
-          Row({ space: 7 }) {
-            LoadingProgress().color(muted).width(16).height(16)
-            Text('工作中…').fontSize(14).fontColor(muted)
+    Stack({ alignContent: Alignment.Bottom }) {
+      List({ space: 17, scroller: this.scroller }) {
+        if (this.earlier > 0 && this.messages.length > 0) {
+          ListItem() {
+            Button('加载更早的消息').fontColor(ink).backgroundColor(glass).enabled(!this.busy).onClick(() => this.loadMessages(true))
           }
         }
+        Repeat<Message>(this.messages).each((row: RepeatItem<Message>) => {
+          if (visible(row.item)) {
+            ListItem() { Transcript({ row: row.item, defaults: this.desktop,
+                streaming: this.generating && row.index === this.messages.length - 1 }) }
+          }
+        }).key((m: Message) => m.id)
+        if (this.generating) {
+          ListItem() {
+            Row({ space: 7 }) {
+              LoadingProgress().color(muted).width(16).height(16)
+              Text('工作中…').fontSize(14).fontColor(muted)
+            }
+          }
+        }
+      }.height('100%').width('100%').maintainVisibleContentPosition(true).onReachEnd(() => this.follow = true)
+        .onScrollFrameBegin((offset: number) => {
+          if (offset < 0) this.follow = false
+          return { offsetRemain: offset }
+        })
+      if (!this.follow && this.messages.length) {
+        Button() { Image($r('app.media.ic_down')).width(20).height(20) }
+          .width(48).height(48).padding(0).backgroundColor(glass).accessibilityText('回到最新消息')
+          .id('chat.follow').onClick(() => {
+            this.follow = true
+            this.bottom()
+          })
       }
-    }.layoutWeight(1).width('100%').onReachEnd(() => this.follow = true)
-      .onScrollFrameBegin((offset: number) => {
-        if (offset < 0) this.follow = false
-        return { offsetRemain: offset }
-      }).margin({ top: 10, bottom: 10 })
+    }.layoutWeight(1).width('100%').margin({ top: 10, bottom: 10 })
     if (this.pane && this.fleet.panes?.some((p: Pane) => p.pane_id === this.pane &&
       p.agent_status === 'blocked' && p.blocked_kind === 'ask')) {
       AgentPrompt({ api: this.client, pane: this.pane, terminal: () => this.present('终端') })
     } else if (this.pane && this.fleet.panes?.some((p: Pane) => p.pane_id === this.pane && p.agent_status === 'blocked')) {
       Button('在终端查看请求').fontColor(ink).backgroundColor(glass).onClick(() => this.present('终端')).margin({ bottom: 8 })
     }
-    if (!this.pane && this.client && this.current) {
+    if (!this.creating && !this.pane && this.client && this.current) {
       Handoff({ api: this.client, thread: this.current.id })
     }
     Column() {

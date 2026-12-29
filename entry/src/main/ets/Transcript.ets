@@ -1,7 +1,7 @@
 import { pasteboard } from '@kit.BasicServicesKit'
 import { common } from '@kit.AbilityKit'
 import { window } from '@kit.ArkUI'
-import { DesktopPrefs, expandTools, desktopPrefs, Message, Part, Block, Run, markdown, clock, inlineImage, attachmentDetail, messageGroups, MessageGroup, ToolLabel, toolLabel, ToolSection, toolSections, inlineRuns, codeRuns, tableColumns, tableTsv, blockGap } from './Protocol'
+import { DesktopPrefs, expandTools, desktopPrefs, Message, Part, Block, Run, MarkdownTail, markdown, clock, inlineImage, attachmentDetail, messageGroups, MessageGroup, ToolLabel, toolLabel, ToolSection, toolSections, inlineRuns, codeRuns, tableColumns, tableTsv, blockGap } from './Protocol'
 
 export const ink = $r('app.color.ink')
 export const muted = $r('app.color.muted')
@@ -11,7 +11,8 @@ export const bg = $r('app.color.window_background')
 export const line = $r('app.color.line')
 
 export function visible(m: Message): boolean {
-  return messageGroups(m.message?.parts ?? []).length > 0
+  return (m.message?.parts ?? []).some((p: Part) => p.type === 'file' || p.type === 'dynamic-tool' ||
+    p.type.startsWith('tool-') || (p.type === 'text' && !!p.text))
 }
 
 const syntax: Record<string, Resource> = {
@@ -168,7 +169,7 @@ export struct Attachment {
       if (this.pending) {
         Button() { Image($r('app.media.ic_close')).width(11).height(11) }
           .width(20).height(20).padding(0).backgroundColor('#CC000000').accessibilityText('移除附件')
-          .responseRegion({ x: -18, y: -6, width: 40, height: 40 }).offset({ x: 6, y: -6 })
+          .responseRegion({ x: -22, y: -10, width: 48, height: 48 }).offset({ x: 6, y: -6 })
           .id('attachment.remove').onClick(() => this.remove())
       }
     }.margin(this.pending ? 7 : { bottom: 8 })
@@ -317,6 +318,8 @@ struct ToolGroup {
 export struct Transcript {
   @Prop defaults: DesktopPrefs = desktopPrefs({})
   @Prop @Watch('refresh') row: Message
+  @Prop @Watch('refresh') streaming: boolean = false
+  private tail?: MarkdownTail
   @State groups: MessageGroup[] = []
 
   aboutToAppear(): void {
@@ -324,7 +327,15 @@ export struct Transcript {
   }
 
   private refresh(): void {
+    if (!this.streaming) this.tail = undefined
     this.groups = messageGroups(this.row.message.parts)
+  }
+
+  private parse(group: MessageGroup, last: boolean): Block[] {
+    const text = group.parts.map((p: Part) => p.text).join('\n')
+    if (!this.streaming || !last) return markdown(text)
+    if (!this.tail) this.tail = new MarkdownTail()
+    return this.tail.parse(text)
   }
 
   @Builder
@@ -382,19 +393,19 @@ export struct Transcript {
 
   build() {
     Column() {
-      ForEach(this.groups, (group: MessageGroup, i: number) => {
-        if (group.kind === 'tool') {
-          ToolGroup({ parts: this.groups[i].parts, defaults: this.defaults })
-        } else if (group.kind === 'file') {
-          Attachment({ file: this.groups[i].parts[0] })
+      Repeat<MessageGroup>(this.groups).each((item: RepeatItem<MessageGroup>) => {
+        if (item.item.kind === 'tool') {
+          ToolGroup({ parts: item.item.parts, defaults: this.defaults })
+        } else if (item.item.kind === 'file') {
+          Attachment({ file: item.item.parts[0] })
         } else if (this.row.message.role === 'user') {
-          Text(group.parts.map((p: Part) => p.text).join('\n')).fontSize(17).fontColor(ink).lineHeight(24)
+          Text(item.item.parts.map((p: Part) => p.text).join('\n')).fontSize(17).fontColor(ink).lineHeight(24)
             .copyOption(CopyOptions.LocalDevice).constraintSize({ maxWidth: '87%' })
             .padding({ left: 15, right: 15, top: 10, bottom: 10 }).backgroundColor($r('app.color.bubble')).borderRadius(22)
         } else {
-          this.blocks(markdown(group.parts.map((p: Part) => p.text).join('\n')))
+          this.blocks(this.parse(item.item, item.index === this.groups.length - 1))
         }
-      }, (g: MessageGroup, i: number) => i + g.kind + (g.kind === 'text' ? g.parts.map((p: Part) => p.text).join('\n') : ''))
+      }).key((g: MessageGroup, i: number) => i + g.kind)
       if (this.row.message.role !== 'user' && this.row.createdAt) {
         Text(clock(this.row.createdAt)).fontSize(11).fontColor(muted).margin({ top: 7 })
       }

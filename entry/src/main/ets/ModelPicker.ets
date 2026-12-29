@@ -9,10 +9,10 @@ const labels: Record<string, string> = {
 
 @Component
 export struct ModelPicker {
-  models: Model[] = []
-  favorites: string[] = []
+  @Prop @Watch('reload') models: Model[]
+  @Prop @Watch('reload') favorites: string[]
   thread: Thread = { id: '', title: '' }
-  defaultId: string = ''
+  @Prop @Watch('reload') defaultId: string
   save: (patch: ModelChange) => Promise<void> = async () => {}
   close: () => void = () => {}
   @State private query: string = ''
@@ -30,6 +30,13 @@ export struct ModelPicker {
     const fast = this.thread.fastMode ?? (this.selected?.capabilities?.defaultServiceTier === 'priority')
     this.speed = fast ? (this.thread.metadata?.ultrafast ? 'Ultrafast' : 'Fast') : '标准'
     this.filter('')
+  }
+
+  private reload(): void {
+    const id = this.selected ? modelKey(this.selected) : this.thread.model || this.defaultId
+    this.selected = this.models.find((m: Model) => modelKey(m) === id)
+    if (!this.selected) this.detail = false
+    this.filter(this.query)
   }
 
   private filter(query: string): void {

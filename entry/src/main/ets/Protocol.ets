@@ -62,6 +62,7 @@ export interface Metadata {
 export interface Message {
   id: string
   createdAt?: string
+  metadata?: Watermark
   message: Body
 }
 
@@ -70,7 +71,10 @@ export interface Body {
   parts: Part[]
 }
 
+interface Watermark { streamEpoch?: string; streamSeq?: number }
+
 export interface Delta {
+  streamEpoch?: string
   type: string
   seq: number
   partIndex: number
@@ -281,16 +285,56 @@ export function generate(thread: Thread, text: string, zone: string, files: Part
   return JSON.stringify(request)
 }
 
-export function applyEvent(rows: Message[], event: ThreadEvent, seen: Map<string, number>): Message[] {
+export class StreamState {
+  seq: number = -1
+  epoch: string = ''
+  shell: number = -1
+  pending: Map<number, Delta> = new Map()
+}
+
+export function applyEvent(rows: Message[], event: ThreadEvent, seen: Map<string, StreamState>): Message[] {
   const d = event.data
   if (event.type === 'message_delta') {
-    const index = rows.findIndex((m: Message) => m.id === d.messageId)
+    const last = rows.length - 1
+    const index = rows[last]?.id === d.messageId ? last : rows.findIndex((m: Message) => m.id === d.messageId)
     const row = rows[index]
     if (!row?.message?.parts) return rows
     const parts = row.message.parts
-    for (const change of d.deltas ?? []) {
-      if (change.seq <= (seen.get(row.id) ?? -1)) continue
-      seen.set(row.id, change.seq)
+    let state = seen.get(row.id)
+    if (!state) {
+      state = new StreamState()
+      state.seq = row.metadata?.streamSeq ?? -1
+      state.epoch = row.metadata?.streamEpoch ?? ''
+      seen.set(row.id, state)
+    }
+    const ready: Delta[] = []
+    for (const delta of d.deltas ?? []) {
+      if (delta.streamEpoch && state.epoch && delta.streamEpoch !== state.epoch) continue
+      if (delta.streamEpoch) state.epoch = delta.streamEpoch
+      // Bash 输出和审批更新使用独立序号。
+      if ((delta.type === 'tool_output_streaming' && delta.partIndex !== undefined) ||
+        (delta.type === 'part_update' && delta.partIndex === -1 && delta.toolCallId)) {
+        if (delta.seq > state.shell) {
+          state.shell = delta.seq
+          ready.push(delta)
+        }
+        continue
+      }
+      if (delta.seq <= state.seq) continue
+      if (state.seq >= 0 && delta.seq > state.seq + 1) {
+        if (state.pending.size < 20) state.pending.set(delta.seq, delta)
+        continue
+      }
+      ready.push(delta)
+      state.seq = delta.seq
+      while (state.pending.has(state.seq + 1)) {
+        state.seq++
+        ready.push(state.pending.get(state.seq)!)
+        state.pending.delete(state.seq)
+      }
+    }
+    if (!ready.length) return rows
+    for (const change of ready) {
       if (change.type === 'part_add' && change.part && !parts[change.partIndex] &&
         (!change.part.toolCallId || !parts.some((p: Part) => p.toolCallId === change.part?.toolCallId))) {
         parts.push(change.part)
@@ -329,7 +373,7 @@ export function applyEvent(rows: Message[], event: ThreadEvent, seen: Map<string
       }
     }
     const result = rows.slice()
-    result[index] = { id: row.id, createdAt: row.createdAt, message: row.message }
+    result[index] = { id: row.id, createdAt: row.createdAt, metadata: row.metadata, message: row.message }
     return result
   }
   if (['message_added', 'message_updated', 'message_sync', 'message_streaming'].includes(event.type) &&
@@ -337,6 +381,10 @@ export function applyEvent(rows: Message[], event: ThreadEvent, seen: Map<string
     const index = rows.findIndex((m: Message) => m.id === d.id)
     if (index < 0) return rows.concat([d])
     if (event.type === 'message_updated' && seen.has(d.id)) return rows
+    const state = seen.get(d.id)
+    if (state && d.metadata?.streamSeq !== undefined && d.metadata.streamEpoch === state.epoch &&
+      d.metadata.streamSeq < state.seq) return rows
+    if (event.type === 'message_sync' || d.metadata?.streamSeq !== undefined) seen.delete(d.id)
     rows[index] = d
     return rows.slice()
   }
@@ -346,6 +394,53 @@ export function applyEvent(rows: Message[], event: ThreadEvent, seen: Map<string
 export function prepend(older: Message[], rows: Message[]): Message[] {
   const existing = new Set(rows.map((row: Message) => row.id))
   return older.filter((row: Message) => !existing.has(row.id)).concat(rows)
+}
+
+export function mergeTail(rows: Message[], page: Thread, offset: number): Message[] | undefined {
+  const tail = page.messages ?? []
+  const start = (page.messagesOffset ?? 0) - offset
+  if (start <= 0) return tail
+  if (!tail.length || rows[start]?.id !== tail[0].id) return undefined
+  return rows.slice(0, start).concat(tail)
+}
+
+export function groupChats(rows: Thread[], project: string, search: string): Thread[][] {
+  const groups: Thread[][] = [[], [], []]
+  const q = search.trim().toLowerCase()
+  for (const t of rows) {
+    if (t.metadata?.gtdStatus === 'archived' || (project && t.workspaceId !== project)) continue
+    if (q && !(t.title || '新对话').toLowerCase().includes(q)) continue
+    groups[t.isFavorited ? 0 : t.isGenerating ? 1 : 2].push(t)
+  }
+  return groups
+}
+
+interface ListDelta {
+  base: string
+  count: number
+  gone: number[]
+  rows: (number | Thread)[][]
+}
+
+export function threadList(raw: string, held: Thread[], tag: string): Thread[] | undefined {
+  const parsed = JSON.parse(raw) as Thread[] | ListDelta
+  if (Array.isArray(parsed)) return parsed.every((t: Thread) => !!t.id) ? parsed : undefined
+  const delta = parsed as ListDelta
+  if (!tag || delta.base !== tag || !Array.isArray(delta.rows) || !Array.isArray(delta.gone)) return undefined
+  const next: Thread[] = []
+  let added = 0
+  let gone = 0
+  for (let i = 0; i <= held.length; i++) {
+    while (delta.rows[added]?.[0] === next.length) {
+      const row = delta.rows[added++][1] as Thread
+      if (!row?.id) return undefined
+      next.push(row)
+    }
+    if (i === held.length) break
+    if (delta.gone[gone] === i) gone++
+    else next.push(held[i])
+  }
+  return added === delta.rows.length && gone === delta.gone.length && next.length === delta.count ? next : undefined
 }
 
 export interface Pane {
@@ -656,12 +751,36 @@ export function blockGap(prev: Block | undefined, next: Block): number {
   return 8
 }
 
-export function markdown(text: string): Block[] {
+export class MarkdownTail {
+  prefix: string = ''
+  blocks: Block[] = []
+
+  parse(text: string): Block[] {
+    if (!text.startsWith(this.prefix) || text.includes('\r')) {
+      this.prefix = ''
+      this.blocks = []
+    }
+    if (text.includes('\r')) return markdown(text)
+    const completed = this.blocks
+    return completed.concat(markdown(text.slice(this.prefix.length), this))
+  }
+}
+
+export function markdown(text: string, tail?: MarkdownTail): Block[] {
   const lines = text.split(/\r?\n/)
   const blocks: Block[] = []
+  let boundary = 0
+  let completed = 0
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]
-    if (!line.trim()) continue
+    if (!line.trim()) {
+      // 只冻结围栏外、已经收到换行符的空行之前的内容。
+      if (tail && i < lines.length - 1) {
+        boundary = i + 1
+        completed = blocks.length
+      }
+      continue
+    }
     const fence = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line)
     if (fence) {
       const start = ++i
@@ -703,6 +822,10 @@ export function markdown(text: string): Block[] {
     } else {
       blocks.push({ kind: 'text', text: line.trim() })
     }
+  }
+  if (tail && boundary) {
+    tail.prefix += lines.slice(0, boundary).join('\n') + '\n'
+    tail.blocks = tail.blocks.concat(blocks.slice(0, completed))
   }
   return blocks
 }

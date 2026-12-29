@@ -13,7 +13,13 @@ interface Frame {
   s?: string
 }
 
+export class Validation {
+  tag: string = ''
+  unchanged: boolean = false
+}
+
 interface Pending {
+  validation?: Validation
   status: number
   chunks: Uint8Array[]
   resolve: (value: string) => void
@@ -113,12 +119,18 @@ export class Backend {
     if (f.t === 'werr' || f.t === 'wclose' || f.t === 'wclosed') this.close()
     const call = this.pending.get(f.id)
     if (!call) return
-    if (f.t === 'hres') call.status = f.status ?? 200
+    if (f.t === 'hres') {
+      call.status = f.status ?? 200
+      if (call.validation && call.status === 200) call.validation.tag = f.headers?.['etag'] ?? ''
+    }
     if (f.t === 'hchunk' && f.b) call.chunks.push(decode(f.b))
     if (f.t === 'hend' || f.t === 'herr') {
       clearTimeout(call.timer)
       this.pending.delete(f.id)
-      if (f.t === 'hend' && call.status >= 200 && call.status < 300) call.resolve(stringOf(join(call.chunks)))
+      if (f.t === 'hend' && call.status === 304 && call.validation?.tag) {
+        call.validation.unchanged = true
+        call.resolve('')
+      } else if (f.t === 'hend' && call.status >= 200 && call.status < 300) call.resolve(stringOf(join(call.chunks)))
       else call.reject(Error('response'))
     }
   }
@@ -166,15 +178,28 @@ export class Backend {
     else await this.write(text)
   }
 
-  async request(path: string, body?: string, method: http.RequestMethod = body ? http.RequestMethod.POST : http.RequestMethod.GET): Promise<string> {
+  async request(path: string, body?: string, method: http.RequestMethod = body ? http.RequestMethod.POST : http.RequestMethod.GET,
+    validation?: Validation): Promise<string> {
     if (this.closed) throw Error('closed')
     const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+    if (validation?.tag) {
+      headers['If-None-Match'] = validation.tag
+      headers['Cache-Control'] = 'max-age=0'
+    }
     if (!this.session) {
       const client = http.createHttp()
       try {
         const r = await client.request(this.offer.target + path, {
           method, header: headers, extraData: body, expectDataType: http.HttpDataType.STRING
         })
+        if (r.responseCode === 304 && validation?.tag) {
+          validation.unchanged = true
+          return ''
+        }
+        if (validation) {
+          const fields = r.header as Record<string, string>
+          validation.tag = fields['etag'] ?? fields['ETag'] ?? ''
+        }
         if (r.responseCode < 200 || r.responseCode >= 300) throw Error('response')
         return r.result as string
       } finally {
@@ -188,7 +213,7 @@ export class Backend {
         reject(Error('request'))
       }
       const timer = setTimeout(timeout, 30000)
-      this.pending.set(id, { status: 0, chunks: [], resolve, reject, timer })
+      this.pending.set(id, { status: 0, chunks: [], validation, resolve, reject, timer })
       this.frame({ t: 'hreq', id, path, method, headers, b: body ? encode(bytes(body)) : undefined })
         .catch(() => {
           clearTimeout(timer)
