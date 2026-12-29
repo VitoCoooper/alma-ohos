@@ -289,7 +289,7 @@ export struct Settings {
       if (this.query.trim() && !modelGroups(offered, this.favorites, '', this.query).length) {
         ListItem() { Text('没有结果').fontSize(15).fontColor(muted).padding(24) }
       }
-    }.width('100%').layoutWeight(1).padding(16).id('settings.models')
+    }.height('100%').width('100%').layoutWeight(1).padding(16).id('settings.models')
     Search({ value: this.query, placeholder: '搜索模型' }).fontColor(ink).backgroundColor(glass)
       .placeholderColor(muted).searchIcon({ color: ink }).height(48).margin({ left: 28, right: 28, bottom: 28 })
       .onChange(value => this.query = value)

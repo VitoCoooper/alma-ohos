@@ -2,6 +2,7 @@ export interface PairingOffer {
   target: string
   code: string
   pairedAt?: string
+  assetRevision?: string
 }
 
 export function reconnectDelay(connectedMs: number, previous: number): number {
@@ -71,7 +72,8 @@ export interface Body {
   parts: Part[]
 }
 
-interface Watermark { streamEpoch?: string; streamSeq?: number }
+interface EndResource { type: string; path?: string }
+interface Watermark { endResources?: EndResource[]; streamEpoch?: string; streamSeq?: number }
 
 export interface Delta {
   streamEpoch?: string
@@ -413,6 +415,41 @@ export function groupChats(rows: Thread[], project: string, search: string): Thr
     groups[t.isFavorited ? 0 : t.isGenerating ? 1 : 2].push(t)
   }
   return groups
+}
+
+interface ChatPreview {
+  pairing: string
+  rows: Thread[]
+}
+
+export function chatPreview(pairing: string, rows: Thread[]): string {
+  const preview: ChatPreview = { pairing, rows: [] }
+  for (const t of rows) {
+    if (t.metadata?.gtdStatus === 'archived') continue
+    preview.rows.push({ id: t.id, title: t.title || '新对话', updatedAt: t.updatedAt, isFavorited: t.isFavorited,
+      isGenerating: t.isGenerating, workspaceId: t.workspaceId, model: t.model })
+    if (preview.rows.length === 16) break
+  }
+  return JSON.stringify(preview)
+}
+
+export function previewRows(pairing: string, raw: string): Thread[] {
+  if (!pairing || !raw) return []
+  try {
+    const preview = JSON.parse(raw) as ChatPreview
+    if (preview.pairing === pairing && Array.isArray(preview.rows) &&
+      preview.rows.every((t: Thread) => typeof t.id === 'string' && !!t.id && typeof t.title === 'string')) {
+      return preview.rows
+    }
+  } catch {
+    return []
+  }
+  return []
+}
+
+export function chatRowKey(t: Thread): string {
+  return t.id ? [t.id, t.title, t.workspaceId, t.updatedAt, t.isGenerating ? '1' : '0', t.model].join('\u0000') :
+    'group:' + t.title
 }
 
 interface ListDelta {
@@ -938,4 +975,33 @@ export function promptKeys(screen: string, latest: string, index: number): strin
   for (let i = 0; i < Math.abs(index - prompt.cursor); i++) keys.push(index > prompt.cursor ? 'down' : 'up')
   keys.push('enter')
   return keys
+}
+
+export function replyFiles(row: Message): Part[] {
+  const files: Part[] = []
+  const paths = new Set<string>()
+  const resources = row.metadata?.endResources
+  if (!Array.isArray(resources)) return files
+  for (const resource of resources) {
+    const path = resource?.path
+    if (resource?.type !== 'file' || typeof path !== 'string' || !/^\/[^/]/.test(path) || paths.has(path)) continue
+    paths.add(path)
+    files.push({ type: 'file', filename: path.split('/').pop(), url: '/api/files-abs-binary?path=' + encodeURIComponent(path) })
+  }
+  return files
+}
+
+export function downloadRoute(url: string): string {
+  const path = url.replace(/^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(?=\/api\/)/i, '')
+  if (/^\/api\/(files-abs-binary|herdr\/file)\?path=[^&#\s]+$/.test(path) ||
+    /^\/api\/herdr\/sent\?pane=[^&#\s]+&path=[^&#\s]+$/.test(path) ||
+    /^\/api\/(gallery\/cache|herdr\/image)\/[\w-][\w.-]*$/.test(path)) return path
+  if (/^\/api\/|^\/\/|[?#\x00-\x1f]/.test(path)) return ''
+  const local = path.replace(/^file:\/\/(?=\/)/, '')
+  if (!/^\/[^/]/.test(local)) return ''
+  try {
+    return '/api/files-abs-binary?path=' + encodeURIComponent(decodeURIComponent(local))
+  } catch {
+    return ''
+  }
 }

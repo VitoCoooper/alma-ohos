@@ -1,3 +1,4 @@
+import { SaveFile } from './Attachments'
 import { Backend } from './Backend'
 import { filePath } from './Protocol'
 import { ink, bg, muted, glass, line } from './Transcript'
@@ -56,6 +57,11 @@ export struct Files {
     }
   }
 
+  private binary(node: Node): string {
+    return this.pane ? '/api/herdr/files/binary?pane=' + encodeURIComponent(this.pane) + '&path=' + encodeURIComponent(node.path) :
+      '/api/workspaces/' + encodeURIComponent(this.space) + '/files-binary/' + filePath(node.path)
+  }
+
   build() {
     Column({ space: 12 }) {
       Row({ space: 12 }) {
@@ -80,12 +86,17 @@ export struct Files {
         List() {
           ForEach(this.rows, (n: Node) => {
             ListItem() {
-              Text((n.type === 'directory' ? '▸   ' : '     ') + n.name).fontColor(ink).fontSize(16)
-                .height(48).width('100%').maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-                .border({ width: { bottom: 0.5 }, color: line }).onClick(() => this.show(this.stack.concat([n])))
+              Row() {
+                Text((n.type === 'directory' ? '▸   ' : '     ') + n.name).fontColor(ink).fontSize(16)
+                  .height(48).layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .onClick(() => this.show(this.stack.concat([n])))
+                if (n.type !== 'directory') {
+                  SaveFile({ api: this.api, file: { type: 'file', filename: n.name }, route: () => this.binary(n) })
+                }
+              }.width('100%').border({ width: { bottom: 0.5 }, color: line })
             }
           }, (n: Node) => n.path)
-        }.layoutWeight(1).width('100%')
+        }.height('100%').layoutWeight(1).width('100%')
       }
     }.backgroundColor(bg).padding(16).width('100%').height('100%')
   }

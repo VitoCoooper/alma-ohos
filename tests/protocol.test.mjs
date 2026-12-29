@@ -5,7 +5,7 @@ import test from 'node:test'
 
 const path = new URL('../entry/src/main/ets/Protocol.ets', import.meta.url)
 const js = stripTypeScriptTypes(readFileSync(path, 'utf8'))
-const { MarkdownTail, threadList, mergeTail, groupChats, phonePrefs, desktopPrefs, settingsPatch, expandTools, connectionInfo, parseLink, reconnectDelay, generate, applyEvent, messageText, messageGroups, toolLabel, toolSections, inlineImage, attachmentDetail, modelGroups, modelName, levels, speeds, modelChange, speedChange, prepend, moveThread, markdown, tableColumns, tableTsv, inlineRuns, blockGap, codeRuns, dayPath, groupOf, paneTitle, mergeItems, filePath, activityGroups, activitySummary, parsePrompt, promptKeys } = await import('data:text/javascript,' + encodeURIComponent(js))
+const { chatPreview, previewRows, chatRowKey, replyFiles, downloadRoute, MarkdownTail, threadList, mergeTail, groupChats, phonePrefs, desktopPrefs, settingsPatch, expandTools, connectionInfo, parseLink, reconnectDelay, generate, applyEvent, messageText, messageGroups, toolLabel, toolSections, inlineImage, attachmentDetail, modelGroups, modelName, levels, speeds, modelChange, speedChange, prepend, moveThread, markdown, tableColumns, tableTsv, inlineRuns, blockGap, codeRuns, dayPath, groupOf, paneTitle, mergeItems, filePath, activityGroups, activitySummary, parsePrompt, promptKeys } = await import('data:text/javascript,' + encodeURIComponent(js))
 
 test('pairing links preserve proxy paths and plus signs, reject missing keys', () => {
   assert.deepEqual(parseLink('alma://connect?u=https%3A%2F%2Fexample.org%2Frelay%2F&e2e=1&k=a+b'),
@@ -365,4 +365,50 @@ test('incremental markdown equals full parsing at every split and after replacem
   }
   const first = tail.parse('已完成\n\n输入')[0]
   assert.equal(tail.parse('已完成\n\n输入中')[0],first)
+})
+
+test('file-only replies deduplicate end resources and preserve literal path characters', () => {
+  const file = { type: 'file', path: '/tmp/报告 #1%.pdf' }
+  const files = replyFiles({ metadata: { endResources: [file, file, { type: 'website' }, { type: 'file', path: '../x' }] } })
+  assert.equal(files.length, 1)
+  assert.equal(files[0].filename, '报告 #1%.pdf')
+  assert.equal(downloadRoute(files[0].url), '/api/files-abs-binary?path=' + encodeURIComponent(file.path))
+  assert.equal(messageGroups(files)[0].kind, 'file')
+})
+
+test('downloads accept desktop files and known media routes only', () => {
+  assert.equal(downloadRoute('file:///tmp/a%20b.pdf'), '/api/files-abs-binary?path=%2Ftmp%2Fa%20b.pdf')
+  assert.equal(downloadRoute('http://localhost:23001/api/gallery/cache/a.png'), '/api/gallery/cache/a.png')
+  for (const path of ['https://example.org/a', '//other/dir', '/api/threads', '/api/gallery/cache/../threads',
+    'http://localhost.example.org/api/gallery/cache/a.png', '/api/files-abs-binary?path=x&key=y']) {
+    assert.equal(downloadRoute(path), '')
+  }
+})
+
+test('startup preview is bounded, pairing-specific and contains no messages or metadata', () => {
+  const rows = Array.from({ length: 20 }, (_, i) => ({
+    id: String(i), title: '对话 ' + i, metadata: { gtdStatus: i === 0 ? 'archived' : 'active', extra: 'private' },
+    messages: [{ text: 'private' }], isFavorited: i === 1, isGenerating: i === 2
+  }))
+  const raw = chatPreview('one', rows)
+  assert.doesNotMatch(raw, /private|messages|metadata/)
+  const preview = previewRows('one', raw)
+  assert.equal(preview.length, 16)
+  assert.equal(preview[0].id, '1')
+  assert.deepEqual(groupChats(preview, '', '').map(group => group.length), [1, 1, 14])
+  assert.deepEqual(previewRows('two', raw), [])
+  assert.deepEqual(previewRows('', raw), [])
+  assert.deepEqual(previewRows('one', '{'), [])
+  assert.deepEqual(previewRows('one', '{"pairing":"one","rows":[null]}'), [])
+})
+
+test('lazy list keeps keys stable except for changes to displayed thread fields', () => {
+  const row = { id: 'id', title: 'A:B', workspaceId: 'C' }
+  const key = chatRowKey(row)
+  assert.equal(chatRowKey({ ...row, messages: [{}] }), key)
+  for (const change of [{ id: 'b' }, { title: 'A', workspaceId: 'B:C' }, { workspaceId: 'D' },
+    { updatedAt: 'now' }, { isGenerating: true }, { model: 'model' }]) {
+    assert.notEqual(chatRowKey({ ...row, ...change }), key)
+  }
+  assert.equal(chatRowKey({ id: '', title: '收藏' }), 'group:收藏')
 })

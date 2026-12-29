@@ -140,7 +140,7 @@ export struct AgentControls {
                 .enabled(!!this.workspace && !this.busy).onClick(() => this.launch(kind))
             }
           })
-        }.layoutWeight(1).width('100%')
+        }.height('100%').layoutWeight(1).width('100%')
       }
     }.padding(16).backgroundColor(bg).width('100%').height('100%')
   }

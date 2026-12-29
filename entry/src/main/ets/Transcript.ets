@@ -1,7 +1,9 @@
 import { pasteboard } from '@kit.BasicServicesKit'
 import { common } from '@kit.AbilityKit'
 import { window } from '@kit.ArkUI'
-import { DesktopPrefs, expandTools, desktopPrefs, Message, Part, Block, Run, MarkdownTail, markdown, clock, inlineImage, attachmentDetail, messageGroups, MessageGroup, ToolLabel, toolLabel, ToolSection, toolSections, inlineRuns, codeRuns, tableColumns, tableTsv, blockGap } from './Protocol'
+import { Backend } from './Backend'
+import { SaveFile } from './Attachments'
+import { replyFiles, DesktopPrefs, expandTools, desktopPrefs, Message, Part, Block, Run, MarkdownTail, markdown, clock, inlineImage, attachmentDetail, messageGroups, MessageGroup, ToolLabel, toolLabel, ToolSection, toolSections, inlineRuns, codeRuns, tableColumns, tableTsv, blockGap } from './Protocol'
 
 export const ink = $r('app.color.ink')
 export const muted = $r('app.color.muted')
@@ -11,7 +13,7 @@ export const bg = $r('app.color.window_background')
 export const line = $r('app.color.line')
 
 export function visible(m: Message): boolean {
-  return (m.message?.parts ?? []).some((p: Part) => p.type === 'file' || p.type === 'dynamic-tool' ||
+  return replyFiles(m).length > 0 || (m.message?.parts ?? []).some((p: Part) => p.type === 'file' || p.type === 'dynamic-tool' ||
     p.type.startsWith('tool-') || (p.type === 'text' && !!p.text))
 }
 
@@ -268,7 +270,7 @@ struct ToolGroup {
               }.width('100%').backgroundColor(panel).borderRadius(12)
             }
           })
-        }.width('100%').layoutWeight(1)
+        }.height('100%').width('100%').layoutWeight(1)
       }.padding({ left: 16, right: 16, bottom: 16 }).width('100%').height('100%').id('tool.detail')
     }
   }
@@ -316,6 +318,7 @@ struct ToolGroup {
 
 @Component
 export struct Transcript {
+  api?: Backend
   @Prop defaults: DesktopPrefs = desktopPrefs({})
   @Prop @Watch('refresh') row: Message
   @Prop @Watch('refresh') streaming: boolean = false
@@ -328,7 +331,7 @@ export struct Transcript {
 
   private refresh(): void {
     if (!this.streaming) this.tail = undefined
-    this.groups = messageGroups(this.row.message.parts)
+    this.groups = messageGroups((this.row.message.parts ?? []).concat(replyFiles(this.row)))
   }
 
   private parse(group: MessageGroup, last: boolean): Block[] {
@@ -397,7 +400,10 @@ export struct Transcript {
         if (item.item.kind === 'tool') {
           ToolGroup({ parts: item.item.parts, defaults: this.defaults })
         } else if (item.item.kind === 'file') {
-          Attachment({ file: item.item.parts[0] })
+          Row({ space: 8 }) {
+            Attachment({ file: item.item.parts[0] }).flexShrink(1)
+            SaveFile({ api: this.api, file: item.item.parts[0] })
+          }
         } else if (this.row.message.role === 'user') {
           Text(item.item.parts.map((p: Part) => p.text).join('\n')).fontSize(17).fontColor(ink).lineHeight(24)
             .copyOption(CopyOptions.LocalDevice).constraintSize({ maxWidth: '87%' })

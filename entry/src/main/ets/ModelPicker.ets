@@ -82,7 +82,7 @@ export struct ModelPicker {
       Row() {
         Text('Fast').fontColor(ink).fontSize(17)
         Blank()
-        Toggle({ type: ToggleType.Switch, isOn: this.speed !== '标准' }).onChange((on: boolean) => {
+        Toggle({ type: ToggleType.Switch, isOn: this.speed !== '标准' }).selectedColor($r('app.color.accent')).onChange((on: boolean) => {
           const next = on ? 'Fast' : '标准'
           this.update(speedChange(next), undefined, next)
         })
@@ -182,7 +182,7 @@ export struct ModelPicker {
                 ListItem() { this.speedRow(speeds(this.selected)) }
               }
             })
-          }.layoutWeight(1).width('100%').padding({ left: 8, right: 8 })
+          }.height('100%').layoutWeight(1).width('100%').padding({ left: 8, right: 8 })
         }
         Search({ value: this.query, placeholder: '搜索模型' }).height(48).fontColor(ink).placeholderColor(muted)
           .backgroundColor(glass).searchIcon({ color: ink }).margin({ top: 8, left: 28, right: 28, bottom: 28 })

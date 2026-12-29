@@ -2,7 +2,7 @@
 
 Alma 的非官方鸿蒙原生客户端，使用 ArkTS 和 ArkUI 开发。连接电脑上的 Alma，在手机上继续对话、查看工具输出和切换模型。
 
-[下载 0.1.0](https://github.com/VitoCoooper/alma-ohos/releases/tag/v0.1.0) · 需要 HarmonyOS API 12 或以上。发布包为未签名 HAP，请使用自己的设备签名安装。包名 `dev.vito.almacompanion`。
+[下载 0.2.0](https://github.com/VitoCoooper/alma-ohos/releases/tag/v0.2.0) · 需要 HarmonyOS API 12 或以上。发布包为未签名 HAP，请使用自己的设备签名安装。包名 `dev.vito.almacompanion`。
 
 参考 [Alma Android 11.17](https://github.com/yetone/alma/tree/848e56a778db674511ba21becc330d961e0902a3/android-native) 和[共享协议](https://github.com/yetone/alma/tree/848e56a778db674511ba21becc330d961e0902a3/shared/lib/relayE2E)，沿用上游图标和中文文案。
 
@@ -12,10 +12,25 @@ Alma 的非官方鸿蒙原生客户端，使用 ArkTS 和 ArkUI 开发。连接�
 
 ## 构建与使用
 
-- 用 DevEco Studio 打开根目录，目标 SDK 6.1.1 (24)，最低 API 12。首次从 Git 检出时复制 `build-profile.example.json5` 为 `build-profile.json5`。真机安装需要为本应用配置独立调试签名，签名配置不加入版本库。
+- 用 DevEco Studio 打开根目录，目标 SDK 26.0.1 (26)，最低 API 12。首次从 Git 检出时复制 `build-profile.example.json5` 为 `build-profile.json5`。真机安装需要为本应用配置独立调试签名，签名配置不加入版本库。
 - 使用 DevEco 自带 JBR 和 SDK，执行 `hvigorw --mode module -p module=entry@default assembleHap --no-daemon`。签名产物为 `entry/build/default/outputs/default/entry-default-signed.hap`。若只生成 unsigned 包，核对 default 产品是否已绑定本机调试签名。
 - 电脑 Alma → 设置 → 远程访问，在手机扫描二维码或粘贴配对链接。配对成功后仅在系统资产存储中保留一台电脑，重新配对会替换旧记录。推荐使用端到端加密链接。未加密的 HTTP 直连会明文传输数据。
 - 使用 Node 24 执行 `node --test tests/*.mjs`。测试不依赖桌面账户。
+
+## 0.2.0 开发验证（2026-12-29）
+
+| 项目 | 本地 | API 26 真机 |
+| --- | --- | --- |
+| SDK | 仅升 SDK 和合入功能后的 Release 均构建通过，最低 API 12。最终签名与未签名 HAP 的 40 个共有文件字节一致，签名包另有 .pages.info。Node 24 回归 42 项通过 | 覆盖安装，系统回读目标 260001026、最低 50000012。原配对、对话列表、历史、设置和模型弹层可用，键盘弹出和收起时输入区随动。系统返回手势通过。已选取保存的 PDF 并移除，未发送。未重新扫码或发送消息 |
+| 冷启动 | 手机应用偏好中保留当前配对前 16 条未归档对话的列表字段，不含消息、附件或配对凭据。已覆盖跨配对隔离、损坏缓存及行更新。用原 AppAnalyzer 配置复跑 arkPerfCheck 和 HPAudit，基线 7 项告警，当前 0 项 | 加密中继，Release。已有缓存时三次首次检测到只读列表分别为 1.19、1.16、1.19 秒，同步后可操作分别为 6.51、10.09、5.68 秒。同步中点击未打开对话，完成后可进入历史及模型列表 |
+| 普通对话 | 模拟分页前后按消息 ID 和条内偏移恢复，取消待执行的回底和恢复跟随通过。锚点超出重取范围时定位到已加载列表开头 | 上滑后切后台返回保持原位。Release 关闭 Wi-Fi 4 秒再恢复，3 条可见消息及边界一致，草稿保留，清空测试草稿后回底末条一致 |
+| Agent | 消息合并回归通过，重连使用同一阅读位置恢复逻辑 | Release 上滑后断开并恢复 Wi-Fi，7 条可见消息及边界一致，点击回底后末条一致 |
+| 个人助手 | 与普通对话共用历史加载和阅读位置恢复逻辑 | Release 主对话在底部断开并恢复 Wi-Fi，3 条可见消息及边界一致，末条可见 |
+| 文件 | 支持回复文件、内嵌附件和项目文件，单次下载上限 20 MB。直连和中继分块用模拟数据验证，覆盖截断和中断。另用模拟文件接口检查取消、同名非空文件、短写清理、成功和离线 | 加密中继项目文件 PNG、PDF、TXT 实际保存后，从已保存文件读取到应用缓存并只读授权，系统预览正常，TXT 内容一致。同名 PNG 触发系统替换确认后取消。未验证直连、回复卡片落盘、下载中断、链接过期及无可用应用 |
+
+冷启动使用 HDC 强停后启动并约每秒读取一次布局，记录首次检测时间。旧版 Release 一次在 7.88 秒检测到在线列表，另一次 26 秒内未检测到。新版 Release 首次无缓存为 9.86 秒。数据受网络及采样间隔影响，不能据此判断在线同步提速。未重测 AppAnalyzer 综合分数。
+
+三类切网均使用现有加密中继配对与已有历史。未覆盖生成中断网及加载更早一页。未在 API 12 设备或模拟器运行。系统分享、API 26 排版和性能对照尚未实施。以下为 0.1.0 记录。
 
 ## 迁移记录
 

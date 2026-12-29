@@ -20,7 +20,10 @@ export async function loadHost(): Promise<PairingOffer | undefined> {
     const rows = await asset.query(query)
     const secret = rows[0]?.get(asset.Tag.SECRET)
     if (secret instanceof Uint8Array) {
-      return JSON.parse(util.TextDecoder.create('utf-8').decodeToString(secret)) as PairingOffer
+      const offer = JSON.parse(util.TextDecoder.create('utf-8').decodeToString(secret)) as PairingOffer
+      const revision = rows[0].get(asset.Tag.UPDATE_TIME)
+      if (!offer.pairedAt && revision instanceof Uint8Array) offer.assetRevision = revision.join('-')
+      return offer
     }
   } catch (error) {
     if ((error as BusinessError).code !== asset.ErrorCode.NOT_FOUND) throw error as Error

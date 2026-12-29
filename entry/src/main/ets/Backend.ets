@@ -18,11 +18,16 @@ export class Validation {
   unchanged: boolean = false
 }
 
+export const MAX_DOWNLOAD = 20 * 1024 * 1024
+
 interface Pending {
+  binary: boolean
+  size: number
+  expected?: number
   validation?: Validation
   status: number
   chunks: Uint8Array[]
-  resolve: (value: string) => void
+  resolve: (value: string | Uint8Array) => void
   reject: (reason: Error) => void
   timer: number
 }
@@ -121,15 +126,33 @@ export class Backend {
     if (!call) return
     if (f.t === 'hres') {
       call.status = f.status ?? 200
+      if (call.binary) {
+        const length = f.headers?.['content-length'] ?? f.headers?.['Content-Length']
+        if (length && !f.headers?.['content-encoding']) call.expected = Number(length)
+      }
       if (call.validation && call.status === 200) call.validation.tag = f.headers?.['etag'] ?? ''
     }
-    if (f.t === 'hchunk' && f.b) call.chunks.push(decode(f.b))
+    if (f.t === 'hchunk' && f.b) {
+      const chunk = decode(f.b)
+      call.size += chunk.length
+      if (call.binary && call.size > MAX_DOWNLOAD) {
+        clearTimeout(call.timer)
+        this.pending.delete(f.id)
+        call.reject(Error('limit'))
+        return
+      }
+      call.chunks.push(chunk)
+    }
     if (f.t === 'hend' || f.t === 'herr') {
       clearTimeout(call.timer)
       this.pending.delete(f.id)
       if (f.t === 'hend' && call.status === 304 && call.validation?.tag) {
         call.validation.unchanged = true
         call.resolve('')
+      } else if (call.binary) {
+        if (f.t === 'hend' && call.status === 200 && (call.expected === undefined || call.expected === call.size)) {
+          call.resolve(join(call.chunks))
+        } else call.reject(Error('response'))
       } else if (f.t === 'hend' && call.status >= 200 && call.status < 300) call.resolve(stringOf(join(call.chunks)))
       else call.reject(Error('response'))
     }
@@ -180,6 +203,15 @@ export class Backend {
 
   async request(path: string, body?: string, method: http.RequestMethod = body ? http.RequestMethod.POST : http.RequestMethod.GET,
     validation?: Validation): Promise<string> {
+    return await this.transfer(path, method, false, body, validation) as string
+  }
+
+  async download(path: string): Promise<Uint8Array> {
+    return await this.transfer(path, http.RequestMethod.GET, true) as Uint8Array
+  }
+
+  private async transfer(path: string, method: http.RequestMethod, binary: boolean, body?: string,
+    validation?: Validation): Promise<string | Uint8Array> {
     if (this.closed) throw Error('closed')
     const headers: Record<string, string> = { 'Content-Type': 'application/json' }
     if (validation?.tag) {
@@ -190,8 +222,13 @@ export class Backend {
       const client = http.createHttp()
       try {
         const r = await client.request(this.offer.target + path, {
-          method, header: headers, extraData: body, expectDataType: http.HttpDataType.STRING
+          method, header: headers, extraData: body, expectDataType: binary ? http.HttpDataType.ARRAY_BUFFER : http.HttpDataType.STRING,
+          maxLimit: binary ? MAX_DOWNLOAD : undefined, usingCache: !binary
         })
+        if (binary) {
+          if (r.responseCode !== 200 || !(r.result instanceof ArrayBuffer)) throw Error('response')
+          return new Uint8Array(r.result)
+        }
         if (r.responseCode === 304 && validation?.tag) {
           validation.unchanged = true
           return ''
@@ -207,13 +244,13 @@ export class Backend {
       }
     }
     const id = String(++this.counter)
-    return new Promise<string>((resolve, reject) => {
+    return new Promise<string | Uint8Array>((resolve, reject) => {
       const timeout = (): void => {
         this.pending.delete(id)
         reject(Error('request'))
       }
       const timer = setTimeout(timeout, 30000)
-      this.pending.set(id, { status: 0, chunks: [], validation, resolve, reject, timer })
+      this.pending.set(id, { binary, size: 0, status: 0, chunks: [], validation, resolve, reject, timer })
       this.frame({ t: 'hreq', id, path, method, headers, b: body ? encode(bytes(body)) : undefined })
         .catch(() => {
           clearTimeout(timer)
