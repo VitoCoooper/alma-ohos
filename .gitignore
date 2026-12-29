@@ -1,0 +1,13 @@
+.hvigor/
+.idea/
+build/
+oh_modules/
+node_modules/
+local.properties
+*.p12
+*.p7b
+*.cer
+*.hap
+.DS_Store
+/build-profile.json5
+/.sign/

@@ -1,0 +1,26 @@
+{
+  "color": [
+    {"name": "window_background", "value": "#1B1B1F"},
+    {"name": "ink", "value": "#F2F1F5"},
+    {"name": "muted", "value": "#A2A1AB"},
+    {"name": "panel", "value": "#242429"},
+    {"name": "glass", "value": "#39393F"},
+    {"name": "line", "value": "#38383E"},
+    {"name": "card", "value": "#2C2C31"},
+    {"name": "choice", "value": "#53535B"},
+    {"name": "accent", "value": "#79C6AC"},
+    {"name": "error", "value": "#FF9389"},
+    {"name": "warning", "value": "#F4C77C"},
+    {"name": "bubble", "value": "#2E2E36"},
+    {"name": "selected", "value": "#595961"},
+    {"name": "option", "value": "#424248"},
+    {"name": "code_bg", "value": "#202025"},
+    {"name": "keyword", "value": "#C678DD"},
+    {"name": "literal", "value": "#56B6C2"},
+    {"name": "string_value", "value": "#98C379"},
+    {"name": "number_value", "value": "#D19A66"},
+    {"name": "function_name", "value": "#61AEEE"},
+    {"name": "comment", "value": "#8B94A4"},
+    {"name": "code_text", "value": "#ABB2BF"}
+  ]
+}
